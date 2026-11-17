@@ -1,4 +1,4 @@
-//! Intel S2600 BMC: standard Redfish, no BIOS attributes, boot order, lockdown or firmware inventory.
+//! Intel S2600 BMC: standard Redfish; boot order by entry name (BIOS 02.01.0017+), no lockdown.
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
@@ -38,6 +38,7 @@ use std::{collections::HashMap, path::Path, time::Duration};
 use tokio::fs::File;
 use tracing::info;
 
+use crate::model::boot::Boot;
 use crate::model::component_integrity::ComponentIntegrities;
 use crate::model::sensor::GPUSensors;
 use crate::model::service_root::RedfishVendor;
@@ -54,6 +55,54 @@ pub struct Bmc {
 impl Bmc {
     pub fn new(standard: RedfishStandard) -> Result<Self, RedfishError> {
         Ok(Self { standard })
+    }
+
+    /// The system's `Boot.BootOrder`. Empty on BIOS older than 02.01.0017, which
+    /// does not hand its boot list to the BMC.
+    async fn boot_order(&self) -> Result<Vec<String>, RedfishError> {
+        let order = self.standard.get_system().await?.boot.boot_order;
+        if order.is_empty() {
+            return Err(RedfishError::NotSupported(
+                "BootOrder is empty: update the BIOS to 02.01.0017".to_string(),
+            ));
+        }
+        Ok(order)
+    }
+}
+
+/// The add-in card's UEFI PXE entry, e.g. "UEFI IPv4: Network 00 at Riser 01 Slot 01".
+/// Onboard and Intel-branded NICs read "UEFI IPv4: Intel ..." and are skipped.
+fn dpu_pxe_entry(order: &[String]) -> Option<&str> {
+    order
+        .iter()
+        .map(String::as_str)
+        .find(|e| {
+            e.starts_with("UEFI IPv4: ")
+                && e.contains(" at Riser ")
+                && !e.starts_with("UEFI IPv4: Intel ")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dpu_pxe_entry;
+
+    #[test]
+    fn picks_the_riser_pxe_entry_not_onboard_or_intel_nics() {
+        let order: Vec<String> = [
+            "Ubuntu",
+            "UEFI IPv4: Intel Network 00 at Baseboard",
+            "UEFI IPv4: Intel X540 Network 00 at Riser 01 Slot 01",
+            "UEFI HTTPv4: Network 00 at Riser 01 Slot 01",
+            "UEFI IPv4: Network 00 at Riser 01 Slot 01",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            dpu_pxe_entry(&order),
+            Some("UEFI IPv4: Network 00 at Riser 01 Slot 01")
+        );
+        assert_eq!(dpu_pxe_entry(&order[..4]), None);
     }
 }
 
@@ -211,12 +260,34 @@ impl Redfish for Bmc {
         })
     }
 
+    /// Puts the DPU's UEFI PXE entry first in `Boot.BootOrder`. BIOS 02.01.0017 lists
+    /// entries by display name (no BootOptions, no MACs), and the BIOS applies the
+    /// change at the next POST, so the read-back only shows it after a reboot.
     fn set_boot_order_dpu_first<'a>(
         &'a self,
         _boot_interface: crate::BootInterfaceRef<'a>,
     ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
-            info!("Intel S2600: skipping set_boot_order_dpu_first (emulator)");
+            let mut order = self.boot_order().await?;
+            let Some(dpu) = dpu_pxe_entry(&order).map(str::to_owned) else {
+                return Err(RedfishError::NotSupported(format!(
+                    "no riser UEFI IPv4 entry in BootOrder {order:?}"
+                )));
+            };
+            if order.first() == Some(&dpu) {
+                return Ok(None);
+            }
+            order.retain(|e| *e != dpu);
+            order.insert(0, dpu);
+            let boot = Boot {
+                boot_order: order,
+                ..Default::default()
+            };
+            let url = format!("Systems/{}", self.standard.system_id());
+            self.standard
+                .client
+                .patch(&url, HashMap::from([("Boot", boot)]))
+                .await?;
             Ok(None)
         })
     }
@@ -311,7 +382,11 @@ impl Redfish for Bmc {
         &'a self,
         _boot_interface: crate::BootInterfaceRef<'a>,
     ) -> crate::RedfishFuture<'a, Result<bool, RedfishError>> {
-        Box::pin(async move { Ok(true) })
+        Box::pin(async move {
+            let order = self.boot_order().await?;
+            let first = order.first().map(String::as_str);
+            Ok(dpu_pxe_entry(&order).is_some_and(|dpu| first == Some(dpu)))
+        })
     }
 
     fn get_component_integrities<'a>(
