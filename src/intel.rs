@@ -176,10 +176,13 @@ impl Redfish for Bmc {
         Box::pin(async move {
             match self.standard.get_software_inventories().await {
                 Ok(v) => Ok(v),
+                // S2600BP BMCs have no UpdateService/FirmwareInventory. An empty
+                // inventory lets NICo's site explorer finish instead of failing
+                // the whole exploration.
                 Err(RedfishError::HTTPErrorCode { status_code, .. })
                     if status_code == StatusCode::NOT_FOUND =>
                 {
-                    Err(RedfishError::NotSupported("FirmwareInventory".to_string()))
+                    Ok(Vec::new())
                 }
                 Err(e) => Err(e),
             }
