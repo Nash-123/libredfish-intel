@@ -272,9 +272,18 @@ impl Redfish for Bmc {
     ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
             let mut order = self.boot_order().await?;
-            let Some(dpu) = dpu_pxe_entry(&order).map(str::to_owned) else {
+            // No DPU in a riser (zero-DPU host): PXE from onboard port 1.
+            // ponytail: assumes Network 00 is the boot NIC (names carry no MAC).
+            let Some(dpu) = dpu_pxe_entry(&order)
+                .or_else(|| {
+                    order.iter().map(String::as_str).find(|e| {
+                        e.starts_with("UEFI IPv4:") && e.contains("Network 00 at Baseboard")
+                    })
+                })
+                .map(str::to_owned)
+            else {
                 return Err(RedfishError::NotSupported(format!(
-                    "no riser UEFI IPv4 entry in BootOrder {order:?}"
+                    "no riser or onboard UEFI IPv4 entry in BootOrder {order:?}"
                 )));
             };
             if order.first() == Some(&dpu) {
