@@ -72,20 +72,40 @@ impl Bmc {
 
 /// The add-in card's UEFI PXE entry, e.g. "UEFI IPv4: Network 00 at Riser 01 Slot 01".
 /// Onboard and Intel-branded NICs read "UEFI IPv4: Intel ..." and are skipped.
+/// No riser entry (zero-DPU host): onboard port 1, "UEFI IPv4: Intel Network 00 at Baseboard".
+/// ponytail: assumes Network 00 is the boot NIC, since names carry no MAC.
 fn dpu_pxe_entry(order: &[String]) -> Option<&str> {
-    order
-        .iter()
-        .map(String::as_str)
+    let entries = || order.iter().map(String::as_str);
+    entries()
         .find(|e| {
             e.starts_with("UEFI IPv4: ")
                 && e.contains(" at Riser ")
                 && !e.starts_with("UEFI IPv4: Intel ")
+        })
+        .or_else(|| {
+            entries()
+                .find(|e| e.starts_with("UEFI IPv4: ") && e.contains("Network 00 at Baseboard"))
         })
 }
 
 #[cfg(test)]
 mod tests {
     use super::dpu_pxe_entry;
+
+    #[test]
+    fn falls_back_to_onboard_port_1_without_a_riser_entry() {
+        let order: Vec<String> = [
+            "Ubuntu",
+            "UEFI IPv4: Intel Network 00 at Baseboard",
+            "UEFI IPv4: Intel Network 01 at Baseboard",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            dpu_pxe_entry(&order),
+            Some("UEFI IPv4: Intel Network 00 at Baseboard")
+        );
+    }
 
     #[test]
     fn picks_the_riser_pxe_entry_not_onboard_or_intel_nics() {
@@ -102,7 +122,10 @@ mod tests {
             dpu_pxe_entry(&order),
             Some("UEFI IPv4: Network 00 at Riser 01 Slot 01")
         );
-        assert_eq!(dpu_pxe_entry(&order[..4]), None);
+        assert_eq!(
+            dpu_pxe_entry(&order[..4]),
+            Some("UEFI IPv4: Intel Network 00 at Baseboard")
+        );
     }
 }
 
@@ -272,16 +295,7 @@ impl Redfish for Bmc {
     ) -> crate::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
             let mut order = self.boot_order().await?;
-            // No DPU in a riser (zero-DPU host): PXE from onboard port 1.
-            // ponytail: assumes Network 00 is the boot NIC (names carry no MAC).
-            let Some(dpu) = dpu_pxe_entry(&order)
-                .or_else(|| {
-                    order.iter().map(String::as_str).find(|e| {
-                        e.starts_with("UEFI IPv4:") && e.contains("Network 00 at Baseboard")
-                    })
-                })
-                .map(str::to_owned)
-            else {
+            let Some(dpu) = dpu_pxe_entry(&order).map(str::to_owned) else {
                 return Err(RedfishError::NotSupported(format!(
                     "no riser or onboard UEFI IPv4 entry in BootOrder {order:?}"
                 )));
