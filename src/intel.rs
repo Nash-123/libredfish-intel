@@ -72,7 +72,8 @@ impl Bmc {
 
 /// The add-in card's UEFI PXE entry, e.g. "UEFI IPv4: Network 00 at Riser 01 Slot 01".
 /// Onboard and Intel-branded NICs read "UEFI IPv4: Intel ..." and are skipped.
-/// No riser entry (zero-DPU host): onboard port 1, "UEFI IPv4: Intel Network 00 at Baseboard".
+/// No riser entry (zero-DPU host): onboard port 1's HTTP boot entry,
+/// "UEFI HTTPv4: Intel Network 00 at Baseboard"; NICo's DHCP only serves HTTPClient.
 /// ponytail: assumes Network 00 is the boot NIC, since names carry no MAC.
 fn dpu_pxe_entry(order: &[String]) -> Option<&str> {
     let entries = || order.iter().map(String::as_str);
@@ -84,7 +85,7 @@ fn dpu_pxe_entry(order: &[String]) -> Option<&str> {
         })
         .or_else(|| {
             entries()
-                .find(|e| e.starts_with("UEFI IPv4: ") && e.contains("Network 00 at Baseboard"))
+                .find(|e| e.starts_with("UEFI HTTPv4: ") && e.contains("Network 00 at Baseboard"))
         })
 }
 
@@ -98,12 +99,13 @@ mod tests {
             "Ubuntu",
             "UEFI IPv4: Intel Network 00 at Baseboard",
             "UEFI IPv4: Intel Network 01 at Baseboard",
+            "UEFI HTTPv4: Intel Network 00 at Baseboard",
         ]
         .map(String::from)
         .to_vec();
         assert_eq!(
             dpu_pxe_entry(&order),
-            Some("UEFI IPv4: Intel Network 00 at Baseboard")
+            Some("UEFI HTTPv4: Intel Network 00 at Baseboard")
         );
     }
 
@@ -122,10 +124,7 @@ mod tests {
             dpu_pxe_entry(&order),
             Some("UEFI IPv4: Network 00 at Riser 01 Slot 01")
         );
-        assert_eq!(
-            dpu_pxe_entry(&order[..4]),
-            Some("UEFI IPv4: Intel Network 00 at Baseboard")
-        );
+        assert_eq!(dpu_pxe_entry(&order[..4]), None);
     }
 }
 
@@ -297,7 +296,7 @@ impl Redfish for Bmc {
             let mut order = self.boot_order().await?;
             let Some(dpu) = dpu_pxe_entry(&order).map(str::to_owned) else {
                 return Err(RedfishError::NotSupported(format!(
-                    "no riser or onboard UEFI IPv4 entry in BootOrder {order:?}"
+                    "no riser UEFI IPv4 or onboard UEFI HTTPv4 entry in BootOrder {order:?}"
                 )));
             };
             if order.first() == Some(&dpu) {
