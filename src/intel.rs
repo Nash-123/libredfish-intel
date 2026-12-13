@@ -70,18 +70,20 @@ impl Bmc {
     }
 }
 
-/// The add-in card's UEFI PXE entry, e.g. "UEFI IPv4: Network 00 at Riser 01 Slot 01".
-/// Onboard and Intel-branded NICs read "UEFI IPv4: Intel ..." and are skipped.
+/// The add-in card's UEFI HTTP boot entry, e.g. "UEFI HTTPv4: Network 00 at Riser 01 Slot 01".
+/// Not its "UEFI IPv4:" (PXE) entry: NICo's DHCP only answers HTTPClient, so PXE gets no
+/// boot file and the BIOS falls through to the disk. Intel-branded NICs read
+/// "UEFI HTTPv4: Intel ..." and are skipped.
 /// No riser entry (zero-DPU host): onboard port 1's HTTP boot entry,
-/// "UEFI HTTPv4: Intel Network 00 at Baseboard"; NICo's DHCP only serves HTTPClient.
+/// "UEFI HTTPv4: Intel Network 00 at Baseboard".
 /// ponytail: assumes Network 00 is the boot NIC, since names carry no MAC.
 fn dpu_pxe_entry(order: &[String]) -> Option<&str> {
     let entries = || order.iter().map(String::as_str);
     entries()
         .find(|e| {
-            e.starts_with("UEFI IPv4: ")
+            e.starts_with("UEFI HTTPv4: ")
                 && e.contains(" at Riser ")
-                && !e.starts_with("UEFI IPv4: Intel ")
+                && !e.starts_with("UEFI HTTPv4: Intel ")
         })
         .or_else(|| {
             entries()
@@ -110,19 +112,19 @@ mod tests {
     }
 
     #[test]
-    fn picks_the_riser_pxe_entry_not_onboard_or_intel_nics() {
+    fn picks_the_riser_http_entry_not_pxe_onboard_or_intel_nics() {
         let order: Vec<String> = [
             "Ubuntu",
             "UEFI IPv4: Intel Network 00 at Baseboard",
-            "UEFI IPv4: Intel X540 Network 00 at Riser 01 Slot 01",
-            "UEFI HTTPv4: Network 00 at Riser 01 Slot 01",
+            "UEFI HTTPv4: Intel X540 Network 00 at Riser 01 Slot 01",
             "UEFI IPv4: Network 00 at Riser 01 Slot 01",
+            "UEFI HTTPv4: Network 00 at Riser 01 Slot 01",
         ]
         .map(String::from)
         .into();
         assert_eq!(
             dpu_pxe_entry(&order),
-            Some("UEFI IPv4: Network 00 at Riser 01 Slot 01")
+            Some("UEFI HTTPv4: Network 00 at Riser 01 Slot 01")
         );
         assert_eq!(dpu_pxe_entry(&order[..4]), None);
     }
@@ -285,7 +287,7 @@ impl Redfish for Bmc {
         })
     }
 
-    /// Puts the DPU's UEFI PXE entry first in `Boot.BootOrder`. BIOS 02.01.0017 lists
+    /// Puts the DPU's UEFI HTTP boot entry first in `Boot.BootOrder`. BIOS 02.01.0017 lists
     /// entries by display name (no BootOptions, no MACs), and the BIOS applies the
     /// change at the next POST, so the read-back only shows it after a reboot.
     fn set_boot_order_dpu_first<'a>(
@@ -296,7 +298,7 @@ impl Redfish for Bmc {
             let mut order = self.boot_order().await?;
             let Some(dpu) = dpu_pxe_entry(&order).map(str::to_owned) else {
                 return Err(RedfishError::NotSupported(format!(
-                    "no riser UEFI IPv4 or onboard UEFI HTTPv4 entry in BootOrder {order:?}"
+                    "no riser or onboard UEFI HTTPv4 entry in BootOrder {order:?}"
                 )));
             };
             if order.first() == Some(&dpu) {
